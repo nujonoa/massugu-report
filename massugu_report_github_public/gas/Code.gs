@@ -98,7 +98,7 @@
 // ここは「保存API全体で共通して使う設定値」です。
 // 普段はほぼ変更不要です。
 
-const BACKEND_VERSION = '1.0.0';
+const BACKEND_VERSION = '2.0.0';
 // Google Driveに自動作成する一番上のフォルダ名
 const ROOT_FOLDER_NAME = '施工日報保管庫';
 // 日報の一覧・AI処理状況などを管理するスプレッドシート名
@@ -156,6 +156,7 @@ const SHEET_HEADERS = [
  * setup()を再実行しても同じ保存先を再利用します。
  */
 function setup() {
+  requireAdministrator_();
   const props = PropertiesService.getScriptProperties();
 
   let rootFolder;
@@ -220,6 +221,7 @@ function setup() {
  * 実行すると「古いキーはすぐ使えなくなる」ので注意。
  */
 function rotateAppToken() {
+  requireAdministrator_();
   const token = generateAppToken_();
   PropertiesService.getScriptProperties().setProperty(PROP_TOKEN_HASH, hashToken_(token));
   const result = {
@@ -240,6 +242,7 @@ function rotateAppToken() {
  * セキュリティのためappTokenそのものは表示しません。
  */
 function getSetupInfo() {
+  requireAdministrator_();
   const props = PropertiesService.getScriptProperties();
   const rootId = props.getProperty(PROP_ROOT_FOLDER_ID);
   const sheetId = props.getProperty(PROP_SPREADSHEET_ID);
@@ -301,29 +304,40 @@ function doPost(e) {
     ensureConfigured_();
     const params = (e && e.parameter) || {};
     // まずアプリキーを確認。ここを通過しないとDrive操作には進めません。
-    validateToken_(params.appToken);
+    const worker = authenticateRequest_(params.appToken);
 
     // HTMLが「何をしたいのか」を action で判定します。
     const action = sanitizeSimple_(params.action, 30);
 
     let result;
     switch (action) {
+      case 'whoami':
+        requireWorker_(worker);
+        result = {ok: true, id: worker.id, name: worker.name};
+        break;
+      case 'history':
+        result = workerHistory_(requireWorker_(worker), params);
+        break;
+      case 'photo':
+      case 'report':
+        result = workerReport_(requireWorker_(worker), params);
+        break;
       case 'ping':
         result = { ok: true, version: BACKEND_VERSION, timestamp: new Date().toISOString() };
         break;
       case 'start':
-        result = startUpload_(params);
+        result = withStorageLock_(() => startUpload_(params, worker));
         break;
       case 'upload':
-        result = uploadFile_(params);
+        result = withStorageLock_(() => uploadFile_(params, worker));
         break;
       case 'finalize':
-        result = finalizeReport_(params);
+        result = withStorageLock_(() => finalizeReport_(params, worker));
         break;
       default:
         throw new Error('不明なactionです。');
     }
-    return postMessageResponse_(requestId, result);
+    return postMessageResponse_(requestId, result, worker ? TEAM_PAGE.split('/').slice(0,3).join('/') : '*');
   } catch (error) {
     console.error(error && error.stack ? error.stack : error);
     return postMessageResponse_(requestId, {
@@ -352,16 +366,23 @@ function doPost(e) {
  * 最後にsessionIdを発行します。
  * 以降のupload / finalizeでは、このsessionIdがないと進めません。
  */
-function startUpload_(params) {
+function startUpload_(params, worker) {
   const reportId = validateReportId_(params.reportId);
   const date = parseWorkDate_(params.workDateTime);
   const root = DriveApp.getFolderById(getRequiredProperty_(PROP_ROOT_FOLDER_ID));
   // 施工日時を基準に「2026年 → 08月」のように自動整理します。
   const yearFolder = getOrCreateFolder_(root, Utilities.formatDate(date, 'Asia/Tokyo', 'yyyy年'));
   const monthFolder = getOrCreateFolder_(yearFolder, Utilities.formatDate(date, 'Asia/Tokyo', 'MM月'));
-  let reportFolder = getOrCreateFolder_(monthFolder, reportId);
+  const parent = worker ? getOrCreateFolder_(monthFolder, worker.id) : monthFolder;
+  const reportFolder = getOrCreateFolder_(parent, reportId);
 
   if (reportFolder.getFilesByName('report.json').hasNext()) {
+    if (worker) {
+      const prior = JSON.parse(reportFolder.getFilesByName('report.json').next().getBlob().getDataAsString());
+      if (prior.workerId !== worker.id) throw new Error('担当を確認してください。');
+      repairIndex_(prior, reportFolder, worker);
+      return {ok: true, alreadySaved: true, reportId: reportId};
+    }
     throw new Error('この日報IDは既に保存済みです。新しい日報IDで送信してください。');
   }
 
@@ -375,7 +396,7 @@ function startUpload_(params) {
     clientVersion: sanitizeSimple_(params.clientVersion, 40)
   }, null, 2), 'application/json');
 
-  const sessionId = createSessionId_(reportId, reportFolder.getId());
+  const sessionId = createSessionId_(reportId, reportFolder.getId(), worker);
   return {
     ok: true,
     reportId: reportId,
@@ -412,10 +433,10 @@ function startUpload_(params) {
  * ・10MB以下か
  * をチェックしています。
  */
-function uploadFile_(params) {
+function uploadFile_(params, worker) {
   const reportId = validateReportId_(params.reportId);
   const folderId = sanitizeSimple_(params.folderId, 120);
-  validateSession_(reportId, folderId, params.sessionId);
+  validateSession_(reportId, folderId, params.sessionId, worker);
 
   const folder = DriveApp.getFolderById(folderId);
   assertReportFolder_(folder, reportId);
@@ -424,6 +445,7 @@ function uploadFile_(params) {
   }
 
   const fileName = sanitizeFileName_(params.fileName);
+  if (['report.json', '_uploading.json'].includes(fileName.toLowerCase())) throw new Error('添付名が不正です。');
   const mimeType = sanitizeMimeType_(params.mimeType);
   const kind = sanitizeSimple_(params.fileKind, 30);
   if (!(kind === 'audio' || kind === 'photo')) throw new Error('fileKindが不正です。');
@@ -481,14 +503,20 @@ function uploadFile_(params) {
  * 将来AI記事化をするときは、このreport.jsonを読めば
  * 日報情報と写真ファイルIDをまとめて取得できます。
  */
-function finalizeReport_(params) {
+function finalizeReport_(params, worker) {
   const reportId = validateReportId_(params.reportId);
   const folderId = sanitizeSimple_(params.folderId, 120);
-  validateSession_(reportId, folderId, params.sessionId);
+  validateSession_(reportId, folderId, params.sessionId, worker);
 
   const folder = DriveApp.getFolderById(folderId);
   assertReportFolder_(folder, reportId);
 
+  if (folder.getFilesByName('report.json').hasNext()) {
+    const prior = JSON.parse(folder.getFilesByName('report.json').next().getBlob().getDataAsString());
+    if ((prior.workerId || '') !== (worker ? worker.id : '')) throw new Error('担当を確認してください。');
+    repairIndex_(prior, folder, worker);
+    return {ok: true, reportId: reportId};
+  }
   const metadataRaw = String(params.metadataJson || '');
   const manifestRaw = String(params.manifestJson || '[]');
   if (!metadataRaw || metadataRaw.length > MAX_METADATA_CHARS) throw new Error('日報データのサイズが不正です。');
@@ -498,11 +526,13 @@ function finalizeReport_(params) {
   const manifest = parseJsonArray_(manifestRaw, 'ファイル一覧');
   if (metadata.reportId !== reportId) throw new Error('日報IDが一致しません。');
   if (manifest.length > MAX_FILES_PER_REPORT) throw new Error('ファイル数が上限を超えています。');
+  if (worker) metadata.worker = worker.name;
   validateRequiredMetadata_(metadata);
   validateManifestFiles_(folder, manifest);
 
   const submittedAt = new Date().toISOString();
   const report = {
+    workerId: worker ? worker.id : '',
     schemaVersion: '1.0',
     reportId: reportId,
     submittedAt: submittedAt,
@@ -526,8 +556,9 @@ function finalizeReport_(params) {
   folder.setDescription('施工日報 ' + reportId + ' / 保存日時 ' + submittedAt);
 
   // Driveへの保存完了後、検索しやすいようスプレッドシートにも目次を作ります。
-  upsertSheetRow_(metadata, manifest, folder, submittedAt);
+  upsertSheetRow_(metadata, manifest, folder, submittedAt, worker);
 
+  if (worker) return {ok: true, reportId: reportId};
   return {
     ok: true,
     reportId: reportId,
@@ -616,67 +647,62 @@ function validateManifestFiles_(folder, manifest) {
  * 複数の施工担当がほぼ同時に送信した場合、
  * スプレッドシートへの書き込みがぶつからないようにするためです。
  */
-function upsertSheetRow_(metadata, manifest, folder, submittedAt) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  try {
-    const spreadsheet = SpreadsheetApp.openById(getRequiredProperty_(PROP_SPREADSHEET_ID));
-    const sheet = ensureSheet_(spreadsheet);
-    const permissions = metadata.publicationPermissions || {};
-    const audio = manifest.find(function(item) { return item.kind === 'audio'; });
-    const photos = manifest.filter(function(item) { return item.kind === 'photo'; });
-    const photoIds = photos.map(function(item) { return item.id; });
+function upsertSheetRow_(metadata, manifest, folder, submittedAt, worker) {
+  const spreadsheet = SpreadsheetApp.openById(getRequiredProperty_(PROP_SPREADSHEET_ID));
+  const sheet = ensureSheet_(spreadsheet);
+  const permissions = metadata.publicationPermissions || {};
+  const audio = manifest.find(function(item) { return item.kind === 'audio'; });
+  const photos = manifest.filter(function(item) { return item.kind === 'photo'; });
+  const photoIds = photos.map(function(item) { return item.id; });
 
-    const row = [
-      metadata.reportId,
-      submittedAt,
-      metadata.workDateTime,
-      safeCell_(metadata.caseNumber),
-      safeCell_(metadata.worker),
-      safeCell_(metadata.publicArea),
-      safeCell_(metadata.category),
-      safeCell_(metadata.customerWords),
-      safeCell_(metadata.symptomCondition),
-      safeCell_(metadata.urgency),
-      safeCell_(metadata.inspectedPoints),
-      safeCell_(metadata.confirmedCause),
-      safeCell_(metadata.causeCertainty),
-      safeCell_(metadata.optionsProposed),
-      safeCell_(metadata.workPerformed),
-      safeCell_(metadata.partsUsed),
-      Number(metadata.durationMinutes),
-      Number(metadata.priceTaxIncluded),
-      safeCell_(metadata.workResult),
-      safeCell_(metadata.futureAdvice),
-      permissions.area === true,
-      permissions.price === true,
-      permissions.photos === true,
-      permissions.customerExplanation === true,
-      permissions.privacyChecked === true,
-      audio ? audio.id : '',
-      JSON.stringify(photoIds),
-      photos.length,
-      folder.getId(),
-      folder.getUrl(),
-      '未処理',
-      '未作成',
-      safeCell_(metadata.clientVersion),
-      BACKEND_VERSION
-    ];
+  const row = [
+    metadata.reportId,
+    submittedAt,
+    metadata.workDateTime,
+    safeCell_(metadata.caseNumber),
+    safeCell_(metadata.worker),
+    safeCell_(metadata.publicArea),
+    safeCell_(metadata.category),
+    safeCell_(metadata.customerWords),
+    safeCell_(metadata.symptomCondition),
+    safeCell_(metadata.urgency),
+    safeCell_(metadata.inspectedPoints),
+    safeCell_(metadata.confirmedCause),
+    safeCell_(metadata.causeCertainty),
+    safeCell_(metadata.optionsProposed),
+    safeCell_(metadata.workPerformed),
+    safeCell_(metadata.partsUsed),
+    Number(metadata.durationMinutes),
+    Number(metadata.priceTaxIncluded),
+    safeCell_(metadata.workResult),
+    safeCell_(metadata.futureAdvice),
+    permissions.area === true,
+    permissions.price === true,
+    permissions.photos === true,
+    permissions.customerExplanation === true,
+    permissions.privacyChecked === true,
+    audio ? audio.id : '',
+    JSON.stringify(photoIds),
+    photos.length,
+    folder.getId(),
+    folder.getUrl(),
+    '未処理',
+    '未作成',
+    safeCell_(metadata.clientVersion),
+    BACKEND_VERSION
+  ];
 
-    let targetRow = sheet.getLastRow() + 1;
-    if (sheet.getLastRow() >= 2) {
-      const match = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1)
-        .createTextFinder(metadata.reportId)
-        .matchEntireCell(true)
-        .findNext();
-      if (match) targetRow = match.getRow();
-    }
-    sheet.getRange(targetRow, 1, 1, SHEET_HEADERS.length).setValues([row]);
-    sheet.getRange(targetRow, 17, 1, 2).setNumberFormat('#,##0');
-  } finally {
-    lock.releaseLock();
+  let targetRow = sheet.getLastRow() + 1;
+  if (sheet.getLastRow() >= 2) {
+    const match = sheet.getRange(2, 29, sheet.getLastRow() - 1, 1)
+      .createTextFinder(folder.getId())
+      .matchEntireCell(true)
+      .findNext();
+    if (match) targetRow = match.getRow();
   }
+  sheet.getRange(targetRow, 1, 1, SHEET_HEADERS.length).setValues([row]);
+  if (worker) sheet.getRange(targetRow, ownerColumn_(sheet, true)).setValue(worker.id);
+  sheet.getRange(targetRow, 17, 1, 2).setNumberFormat('#,##0');
 }
 
 /**
@@ -700,6 +726,7 @@ function ensureSheet_(spreadsheet) {
     : [];
   const needsHeaders = SHEET_HEADERS.some(function(header, i) { return currentHeaders[i] !== header; });
   if (needsHeaders) {
+    if (sheet.getMaxColumns() < SHEET_HEADERS.length) sheet.insertColumnsAfter(sheet.getMaxColumns(), SHEET_HEADERS.length - sheet.getMaxColumns());
     sheet.getRange(1, 1, 1, SHEET_HEADERS.length).setValues([SHEET_HEADERS]);
     sheet.getRange(1, 1, 1, SHEET_HEADERS.length)
       .setBackground('#172033')
@@ -777,9 +804,9 @@ function removeFilesByName_(folder, name) {
  * 「startでGAS自身が発行した組み合わせですよ」
  * と証明するための簡易署名です。
  */
-function createSessionId_(reportId, folderId) {
+function createSessionId_(reportId, folderId, worker) {
   const secret = getRequiredProperty_(PROP_SESSION_SECRET);
-  const signature = Utilities.computeHmacSha256Signature(reportId + '|' + folderId, secret);
+  const signature = Utilities.computeHmacSha256Signature(reportId + '|' + folderId + (worker ? '|' + worker.id : ''), secret);
   return Utilities.base64EncodeWebSafe(signature).replace(/=+$/, '');
 }
 
@@ -788,8 +815,8 @@ function createSessionId_(reportId, folderId) {
  * -------------------------------------------------------------
  * upload / finalize時のsessionIdが正しいか確認します。
  */
-function validateSession_(reportId, folderId, sessionId) {
-  const expected = createSessionId_(reportId, folderId);
+function validateSession_(reportId, folderId, sessionId, worker) {
+  const expected = createSessionId_(reportId, folderId, worker);
   if (!constantTimeEquals_(expected, String(sessionId || ''))) throw new Error('アップロードセッションが無効です。');
 }
 
@@ -1020,17 +1047,18 @@ function userSafeError_(error) {
  *
  * という橋渡しをしています。
  */
-function postMessageResponse_(requestId, payload) {
+function postMessageResponse_(requestId, payload, origin) {
   const response = Object.assign({
     source: 'massugu-report-backend',
     requestId: requestId,
     backendVersion: BACKEND_VERSION
   }, payload || {});
   const json = JSON.stringify(response).replace(/</g, '\\u003c').replace(/-->/g, '--\\>');
+  const target = JSON.stringify(origin || '*');
   const html = '<!doctype html><html><head><meta charset="utf-8"></head><body>' +
     '<script>(function(){var p=' + json + ';' +
-    'try{if(window.top){window.top.postMessage(p,"*");}}catch(e){}' +
-    'try{if(window.parent&&window.parent!==window.top){window.parent.postMessage(p,"*");}}catch(e){}' +
+    'try{if(window.top){window.top.postMessage(p,' + target + ');}}catch(e){}' +
+    'try{if(window.parent&&window.parent!==window.top){window.parent.postMessage(p,' + target + ');}}catch(e){}' +
     '})();<\/script><p style="font-family:sans-serif;font-size:12px">処理が完了しました。</p></body></html>';
   return HtmlService.createHtmlOutput(html)
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
@@ -1047,4 +1075,178 @@ function escapeHtml_(value) {
   return String(value).replace(/[&<>"']/g, function(ch) {
     return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
   });
+}
+
+// 管理者が使用する配布ページ。GASは既存の保存先を引き継いで再デプロイする。
+const TEAM_PAGE = 'https://massugu-denki.jp/massugu_report_v1/team/';
+const OWNER_HEADER = '施工担当ID';
+const ROSTER_NAME = '施工担当配布';
+const WORKER_ID = /^w_[a-f0-9]{32}$/;
+
+function setupWorkerPortal() {
+  requireAdministrator_();
+  const book = SpreadsheetApp.openById(getRequiredProperty_(PROP_SPREADSHEET_ID));
+  ownerColumn_(ensureSheet_(book), true);
+  const roster = book.getSheetByName(ROSTER_NAME) || book.insertSheet(ROSTER_NAME);
+  if (!roster.getLastRow()) {
+    roster.appendRow(['表示名', '施工担当ID', '操作', '本人専用URL', '状態']);
+    roster.setFrozenRows(1);
+    roster.setColumnWidth(1, 160);
+    roster.setColumnWidth(4, 320);
+  }
+}
+
+// 管理台帳の編集者だけで実行。発行は新規と再発行を兼ね、担当IDは固定する。
+function applyWorkerChanges() {
+  requireAdministrator_();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    setupWorkerPortal();
+    const book = SpreadsheetApp.openById(getRequiredProperty_(PROP_SPREADSHEET_ID));
+    const sheet = book.getSheetByName(ROSTER_NAME);
+    const rows = sheet.getDataRange().getDisplayValues().slice(1);
+    const props = PropertiesService.getScriptProperties();
+    const endpoint = ScriptApp.getService().getUrl();
+    if (!endpoint || !endpoint.endsWith('/exec')) throw new Error('先にGASをウェブアプリとしてデプロイしてください。');
+    rows.forEach(function(row, i) {
+      const name = row[0].trim(), action = row[2].trim();
+      if (!action) return;
+      if (!name || !['発行', '停止'].includes(action)) throw new Error((i + 2) + '行目の表示名または操作を確認してください。');
+      let id = row[1].trim();
+      if (id && (!WORKER_ID.test(id) || rows.filter(r => r[1].trim() === id).length !== 1)) throw new Error('施工担当IDが不正または重複しています。');
+      if (!id && action === '停止') throw new Error('停止する施工担当IDがありません。');
+      if (!id) {
+        id = 'w_' + Utilities.getUuid().replace(/-/g, '');
+        sheet.getRange(i + 2, 2).setValue(id);
+      }
+      let url = '';
+      if (action === '発行') {
+        const token = id + '.' + generateAppToken_();
+        props.setProperty('worker:' + id, JSON.stringify({name: name, hash: hashToken_(token)}));
+        url = TEAM_PAGE + '#api=' + encodeURIComponent(endpoint) + '&key=' + encodeURIComponent(token);
+      } else {
+        props.deleteProperty('worker:' + id);
+      }
+      sheet.getRange(i + 2, 3, 1, 3).setValues([['', url, url ? '利用中' : '停止']]);
+    });
+  } finally { lock.releaseLock(); }
+}
+
+function ownerColumn_(sheet, create) {
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const column = headers.indexOf(OWNER_HEADER) + 1;
+  if (column || !create) return column;
+  const next = headers.length + 1;
+  if (sheet.getMaxColumns() < next) sheet.insertColumnAfter(headers.length);
+  sheet.getRange(1, next).setValue(OWNER_HEADER);
+  return next;
+}
+
+function authenticateRequest_(token) {
+  const value = String(token || '');
+  const match = /^(w_[a-f0-9]{32})\.[a-f0-9]{64}$/.exec(value);
+  if (!match) { validateToken_(value); return null; }
+  const raw = PropertiesService.getScriptProperties().getProperty('worker:' + match[1]);
+  const stored = raw && JSON.parse(raw);
+  if (!stored || !constantTimeEquals_(stored.hash, hashToken_(value))) throw new Error('専用リンクが無効です。管理者に再発行を依頼してください。');
+  return {id: match[1], name: stored.name};
+}
+
+function requireWorker_(worker) {
+  if (!worker) throw new Error('施工担当者の専用リンクが必要です。');
+  return worker;
+}
+
+function repairIndex_(report, folder, worker) {
+  const sheet = SpreadsheetApp.openById(getRequiredProperty_(PROP_SPREADSHEET_ID)).getSheetByName(SHEET_NAME);
+  if (sheet && sheet.getLastRow() > 1) {
+    const found = sheet.getRange(2, 29, sheet.getLastRow() - 1, 1).createTextFinder(folder.getId()).matchEntireCell(true).findNext();
+    if (found) {
+      if (worker) {
+        const cell = sheet.getRange(found.getRow(), ownerColumn_(sheet, true));
+        if (!cell.getValue()) cell.setValue(worker.id);
+      }
+      return;
+    }
+  }
+  upsertSheetRow_(report.metadata, report.files, folder, report.submittedAt, worker);
+}
+
+function historySheet_() {
+  return SpreadsheetApp.openById(getRequiredProperty_(PROP_SPREADSHEET_ID)).getSheetByName(SHEET_NAME);
+}
+
+function displayWorkDate_(value) {
+  if (value instanceof Date) return Utilities.formatDate(value, 'Asia/Tokyo', 'yyyy-MM-dd HH:mm');
+  return String(value || '').replace('T', ' ').slice(0, 16);
+}
+
+function workerHistory_(worker, params) {
+  const sheet = historySheet_();
+  const column = sheet && ownerColumn_(sheet, false);
+  const reports = [];
+  if (!column || sheet.getLastRow() < 2) return {ok: true, reports: reports, next: 0};
+  const cursor = params.before ? Number(params.before) : sheet.getLastRow() + 1;
+  if (!Number.isSafeInteger(cursor) || cursor < 2) throw new Error('一覧を再度開いてください。');
+  const last = Math.min(cursor - 1, sheet.getLastRow());
+  if (last < 2) return {ok: true, reports: reports, next: 0};
+  const owners = sheet.getRange(2, column, last - 1, 1).getValues();
+  const query = String(params.q || '').slice(0, 100).trim().toLowerCase();
+  const month = String(params.month || '');
+  if (month && !/^\d{4}-\d{2}$/.test(month)) throw new Error('年月の形式を確認してください。');
+  // 台帳全体の本文は読み込まず、担当行が存在するブロックの基本項目だけ取得。
+  for (let end = last; end >= 2; end -= 300) {
+    const begin = Math.max(2, end - 299);
+    if (!owners.slice(begin - 2, end - 1).some(v => v[0] === worker.id)) continue;
+    const data = sheet.getRange(begin, 1, end - begin + 1, Math.max(column, 7)).getValues();
+    for (let row = end; row >= begin; row--) {
+      if (data[row - begin][column - 1] !== worker.id) continue;
+      const r = data[row - begin], date = displayWorkDate_(r[2]);
+      if (month && !date.startsWith(month)) continue;
+      if (query && ![r[0], r[3], r[5], r[6]].join(' ').toLowerCase().includes(query)) continue;
+      if (reports.length === 20) return {ok: true, reports: reports, next: reports[19].row};
+      reports.push({row: row, id: String(r[0]), date: date, number: String(r[3]), area: String(r[5]), category: String(r[6])});
+    }
+  }
+  return {ok: true, reports: reports, next: 0};
+}
+
+function workerReport_(worker, params) {
+  const sheet = historySheet_();
+  const column = sheet && ownerColumn_(sheet, false);
+  const row = Number(params.row);
+  const missing = '日報を開けません。一覧を更新してください。';
+  if (!column || !Number.isSafeInteger(row) || row < 2 || row > sheet.getLastRow()) throw new Error(missing);
+  const r = sheet.getRange(row, 1, 1, Math.max(column, SHEET_HEADERS.length)).getValues()[0];
+  if (r[column - 1] !== worker.id || r[0] !== params.reportId) throw new Error(missing);
+  const photoIds = JSON.parse(r[26] || '[]');
+  if (params.action === 'photo') {
+    const index = Number(params.index);
+    if (!Number.isInteger(index) || index < 0 || index >= photoIds.length) throw new Error('写真が見つかりません。');
+    const file = DriveApp.getFileById(String(photoIds[index]));
+    const parents = file.getParents();
+    if (!parents.hasNext() || parents.next().getId() !== String(r[28])) throw new Error('写真を開けません。');
+    const thumbnail = file.getThumbnail();
+    const blob = thumbnail || (file.getSize() <= 1500000 ? file.getBlob() : null);
+    if (!blob || !/^image\/(jpeg|png|webp|gif)$/.test(blob.getContentType())) throw new Error('この写真のプレビューは利用できません。');
+    return {ok: true, mime: blob.getContentType(), data: Utilities.base64Encode(blob.getBytes())};
+  }
+  const fields = [2,3,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,27]
+    .filter(i => r[i] !== '' && r[i] != null)
+    .map(i => [SHEET_HEADERS[i], i === 2 ? displayWorkDate_(r[i]) : String(r[i])]);
+  return {ok: true, fields: fields, photos: photoIds.length};
+}
+
+function withStorageLock_(action) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try { return action(); } finally { lock.releaseLock(); }
+}
+
+// 管理操作は所有者として実行するウェブアプリの管理者本人に限る。
+function requireAdministrator_() {
+  const active = Session.getActiveUser().getEmail();
+  const owner = Session.getEffectiveUser().getEmail();
+  if (!active || !owner || active !== owner) throw new Error('管理者アカウントが必要です。');
 }
