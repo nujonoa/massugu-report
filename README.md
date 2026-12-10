@@ -4,6 +4,10 @@
 
 > HTML + JavaScript + Google Apps Script + Google Drive / Google Sheets で構成しています。
 
+## 施工担当者への配布
+
+担当者専用リンクで日報を登録し、自分の登録済み案件の明細・施工写真を確認できる画面を `team/` に用意しています。管理者が担当IDを付けた過去の日報も対象です。[公開と配布の手順](team/SETUP.md)
+
 ## Demo
 
 実際の画面はこちらです。
